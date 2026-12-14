@@ -8,29 +8,46 @@ import json
 import time
 import hashlib
 import re
-from typing import List, Dict, Any, Optional, Tuple
+import socket
+import threading
+import contextlib
+from typing import List, Dict, Any, Optional, Tuple, Callable
 from playwright.sync_api import sync_playwright
 
 from core.converter import (
     parse_geo_to_points,
     convert_points_to_wgs84,
     extract_pois_from_raw_json,
-    bd09mc_to_wgs84,
-    bd09_to_wgs84,
     smart_convert_coords,
+    is_polygon_geo,
 )
 from core.exporter import export_aoi_geojson
 
-# 本地缓存目录
-_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".cache")
+# 本地缓存目录与默认持久化浏览器配置目录
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_CACHE_DIR = os.path.join(_BASE_DIR, ".cache")
+_PROFILE_DIR = os.path.join(_BASE_DIR, ".browser_profile")
+_DEFAULT_CACHE_TTL_S = 7 * 86400
+_CRAWL_LOCK = threading.Lock()
+
+_BDIMG_STATIC_HOSTS = (
+    "webmap0.bdimg.com",
+    "webmap1.bdimg.com",
+    "maponline0.bdimg.com",
+    "maponline1.bdimg.com",
+    "maponline2.bdimg.com",
+    "maponline3.bdimg.com",
+)
 
 
-def _get_cache(prefix: str, key: str) -> Optional[Any]:
+def _get_cache(prefix: str, key: str, ttl_s: Optional[int] = _DEFAULT_CACHE_TTL_S) -> Optional[Any]:
     try:
         os.makedirs(_CACHE_DIR, exist_ok=True)
         h = hashlib.md5(key.encode("utf-8")).hexdigest()[:16]
         path = os.path.join(_CACHE_DIR, f"{prefix}_{h}.json")
         if os.path.exists(path):
+            if ttl_s is not None and (time.time() - os.path.getmtime(path)) > ttl_s:
+                return None
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
     except Exception:
@@ -49,19 +66,38 @@ def _set_cache(prefix: str, key: str, data: Any):
         pass
 
 
+def _build_ipv4_host_rules() -> Optional[str]:
+    """为部分 IPv6 握手易失败的 bdimg 静态域解析当前 IPv4 地址"""
+    rules = []
+    for host in _BDIMG_STATIC_HOSTS:
+        try:
+            ip = socket.gethostbyname(host)
+            if ip:
+                rules.append(f"MAP {host} {ip}")
+        except OSError:
+            continue
+    return ", ".join(rules) if rules else None
+
+
+def _browser_launch_args() -> List[str]:
+    """构建浏览器启动参数并附带 bdimg 动态 IPv4 解析规则"""
+    args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+    ]
+    host_rules = _build_ipv4_host_rules()
+    if host_rules:
+        args.append(f"--host-resolver-rules={host_rules}")
+    return args
+
+
 def _launch_browser(p, headless: bool = True):
     """启动浏览器，优先使用系统已安装 Chrome，兜底 Playwright Chromium"""
-    opts = dict(
-        headless=headless,
-        args=[
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--disable-software-rasterizer",
-        ],
-    )
+    opts = dict(headless=headless, args=_browser_launch_args())
     try:
         return p.chromium.launch(channel="chrome", **opts)
     except Exception:
@@ -69,17 +105,103 @@ def _launch_browser(p, headless: bool = True):
 
 
 def _create_context(browser):
-    """创建反检测浏览器上下文"""
-    context = browser.new_context(
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
+    """创建与浏览器内核版本一致的反检测上下文"""
+    return browser.new_context(
         viewport={"width": 1920, "height": 1080},
         locale="zh-CN",
     )
-    return context
+
+
+@contextlib.contextmanager
+def _open_browser_context(p, headless: bool = True, user_data_dir: Optional[str] = None):
+    """统一打开浏览器上下文；传入 user_data_dir 时复用持久化配置目录以保留会话状态"""
+    if user_data_dir:
+        os.makedirs(user_data_dir, exist_ok=True)
+        opts = dict(
+            headless=headless,
+            args=_browser_launch_args(),
+            viewport={"width": 1920, "height": 1080},
+            locale="zh-CN",
+        )
+        try:
+            context = p.chromium.launch_persistent_context(user_data_dir, channel="chrome", **opts)
+        except Exception:
+            context = p.chromium.launch_persistent_context(user_data_dir, **opts)
+        try:
+            yield context
+        finally:
+            try:
+                context.close()
+            except Exception:
+                pass
+    else:
+        browser = _launch_browser(p, headless=headless)
+        context = None
+        try:
+            context = _create_context(browser)
+            yield context
+        finally:
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+def _is_search_url(url: str) -> bool:
+    """精确匹配百度地图搜索接口 qt=s，避免误匹配 qt=subwayscity / qt=ssn"""
+    return bool(re.search(r"[?&]qt=s(&|$)", url or ""))
+
+
+def _is_detail_url(url: str) -> bool:
+    """精确匹配详情接口"""
+    u = url or ""
+    return "detailConInfo" in u or bool(re.search(r"[?&]qt=(ext|inf|con|cur)(&|$)", u))
+
+
+def _has_captcha_flag(data: Any) -> bool:
+    """检测百度响应是否包含人机验证标记"""
+    if not isinstance(data, dict):
+        return False
+    anti = (data.get("result") or {}).get("anti_session")
+    return isinstance(anti, dict) and bool(anti.get("need_recaptcha"))
+
+
+def _wait_until(page, predicate: Callable[[], bool], max_ms: int = 4500, step_ms: int = 200) -> bool:
+    """事件驱动轮询等待条件满足，避免无意义长 sleep"""
+    elapsed = 0
+    while elapsed < max_ms:
+        if predicate():
+            return True
+        page.wait_for_timeout(step_ms)
+        elapsed += step_ms
+    return bool(predicate())
+
+
+def _submit_baidu_search(page, place_name: str, timeout_ms: int = 25000) -> None:
+    """打开百度地图首页并触发搜索"""
+    try:
+        page.goto("https://map.baidu.com/", wait_until="load", timeout=timeout_ms)
+    except Exception:
+        pass
+    page.wait_for_timeout(1000)
+
+    sb = page.locator("#sole-input")
+    sb.wait_for(state="visible", timeout=8000)
+    sb.click()
+    page.wait_for_timeout(150)
+    sb.fill(place_name)
+    page.wait_for_timeout(250)
+
+    search_btn = page.locator("#search-button")
+    if search_btn.count() > 0 and search_btn.is_visible():
+        search_btn.click()
+    else:
+        page.keyboard.press("Enter")
 
 
 def _add_anti_detect_script(page):
@@ -138,59 +260,69 @@ def extract_candidates_from_search_json(data: Any) -> List[Dict[str, Any]]:
 
 
 def extract_geo_from_detail_json(data: Any) -> Optional[str]:
-    """从百度详情响应 JSON 中提取 guoke_geo / geo 字符串"""
+    """从百度搜索/详情响应 JSON 中提取多边形 guoke_geo / geo 字符串（优先返回面轮廓，跳过单点坐标）"""
     if not isinstance(data, dict):
         return None
 
-    # 路径1: content.ext.detail_info.guoke_geo.geo
+    candidates: List[str] = []
+
+    def _push(val: Any) -> None:
+        if isinstance(val, str) and "|" in val and len(val) > 10:
+            candidates.append(val)
+
     try:
         content = data.get("content", {})
         if isinstance(content, list):
             content = content[0] if content else {}
         if isinstance(content, dict):
-            # 尝试多种层级
             ext = content.get("ext", {})
             if isinstance(ext, dict):
                 dinfo = ext.get("detail_info", {})
                 if isinstance(dinfo, dict):
                     ggeo = dinfo.get("guoke_geo", {})
-                    if isinstance(ggeo, dict) and ggeo.get("geo"):
-                        return str(ggeo["geo"])
-                    if dinfo.get("geo"):
-                        return str(dinfo["geo"])
-            if content.get("geo"):
-                return str(content["geo"])
+                    if isinstance(ggeo, dict):
+                        _push(ggeo.get("geo"))
+                    _push(dinfo.get("geo"))
+            _push(content.get("profile_geo"))
+            _push(content.get("geo"))
     except Exception:
         pass
 
-    # 路径2: 直接递归搜索包含 'geo' 键且长度显著的字符串
-    def _search_geo(node):
+    def _collect_geo(node: Any) -> None:
         if isinstance(node, dict):
-            if "geo" in node and isinstance(node["geo"], str) and "|" in node["geo"] and len(node["geo"]) > 20:
-                return node["geo"]
             if "guoke_geo" in node and isinstance(node["guoke_geo"], dict):
-                g = node["guoke_geo"].get("geo")
-                if isinstance(g, str) and "|" in g:
-                    return g
+                _push(node["guoke_geo"].get("geo"))
+            _push(node.get("profile_geo"))
+            _push(node.get("geo"))
             for v in node.values():
-                res = _search_geo(v)
-                if res:
-                    return res
+                _collect_geo(v)
         elif isinstance(node, list):
             for item in node:
-                res = _search_geo(item)
-                if res:
-                    return res
-        return None
+                _collect_geo(item)
 
-    return _search_geo(data)
+    _collect_geo(data)
+
+    polygon_cands = [g for g in candidates if is_polygon_geo(g)]
+    for g in polygon_cands:
+        if g.startswith("4|"):
+            return g
+    if polygon_cands:
+        return polygon_cands[0]
+    return None
 
 
-def search_place_candidates(query: str, headless: bool = True, timeout_ms: int = 15000, logger=None) -> List[Dict[str, Any]]:
-    """搜索地点，返回候选列表"""
-    q = (query or "").strip()
-    if not q:
-        return []
+def _deduplicate_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按 UID（无 UID 时按名称+地址）去重候选地点，保留同名不同城条目并优先排列有 UID 项"""
+    ordered = sorted(candidates, key=lambda x: (1 if x.get("uid") else 0), reverse=True)
+    unique: List[Dict[str, Any]] = []
+    seen = set()
+    for c in ordered:
+        uid = (c.get("uid") or "").strip()
+        key = f"uid:{uid}" if uid else f"na:{c.get('name', '')}|{c.get('address', '')}"
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    return unique
 
 def fetch_fast_suggestions(query: str) -> List[Dict[str, Any]]:
     """快速从百度地图全国联想接口获取候选地点 (耗时 < 100ms)"""
@@ -235,19 +367,29 @@ def fetch_fast_suggestions(query: str) -> List[Dict[str, Any]]:
         return []
 
 
-def search_place_candidates(query: str, headless: bool = True, timeout_ms: int = 15000, logger=None) -> List[Dict[str, Any]]:
+def search_place_candidates(
+    query: str,
+    headless: bool = True,
+    timeout_ms: int = 25000,
+    logger=None,
+    use_cache: bool = True,
+    user_data_dir: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """搜索地点，返回候选列表（多层融合策略：快速全国联想 + 浏览器深度检索）"""
     q = (query or "").strip()
     if not q:
         return []
 
-    cached = _get_cache("search", q)
-    if cached:
-        if logger:
-            logger(f"命中本地搜索缓存: {q} ({len(cached)} 个候选)")
-        return cached
+    if use_cache:
+        cached = _get_cache("search", q)
+        if cached:
+            if logger:
+                logger(f"命中本地搜索缓存: {q} ({len(cached)} 个候选)")
+            return cached
 
-    candidates = []
+    candidates: List[Dict[str, Any]] = []
+    pw_candidates: List[Dict[str, Any]] = []
+    state = {"captcha": False}
     if logger:
         logger(f"正在搜索地点候选: {q} ...")
 
@@ -258,67 +400,52 @@ def search_place_candidates(query: str, headless: bool = True, timeout_ms: int =
 
     # 2. 调用 Playwright 深度检索获取丰富属性与精确 UID
     try:
-        with sync_playwright() as p:
-            browser = _launch_browser(p, headless=headless)
-            context = _create_context(browser)
-            page = context.new_page()
-            _add_anti_detect_script(page)
-
-            def on_resp(response):
-                if "qt=s" in response.url or "qt=con" in response.url or "qt=cur" in response.url:
+        with _CRAWL_LOCK:
+            with sync_playwright() as p:
+                with _open_browser_context(p, headless=headless, user_data_dir=user_data_dir) as context:
+                    page = context.new_page()
+                    _add_anti_detect_script(page)
                     try:
-                        data = response.json()
-                        cands = extract_candidates_from_search_json(data)
-                        if cands:
-                            candidates.extend(cands)
-                    except Exception:
-                        pass
+                        def on_resp(response):
+                            url = response.url
+                            if _is_search_url(url) or _is_detail_url(url):
+                                try:
+                                    data = response.json()
+                                    if _has_captcha_flag(data):
+                                        state["captcha"] = True
+                                        return
+                                    cands = extract_candidates_from_search_json(data)
+                                    if cands:
+                                        pw_candidates.extend(cands)
+                                except Exception:
+                                    pass
 
-            page.on("response", on_resp)
-            page.goto("https://map.baidu.com/", wait_until="domcontentloaded", timeout=timeout_ms)
-            page.wait_for_timeout(800)
+                        page.on("response", on_resp)
+                        _submit_baidu_search(page, q, timeout_ms=timeout_ms)
+                        _wait_until(page, lambda: len(pw_candidates) > 0 or state["captcha"], max_ms=4500)
 
-            sb = page.locator("#sole-input")
-            sb.wait_for(state="visible", timeout=8000)
-            sb.click()
-            page.wait_for_timeout(150)
-            sb.fill(q)
-            page.wait_for_timeout(200)
-            
-            search_btn = page.locator("#search-button")
-            if search_btn.is_visible():
-                search_btn.click()
-            else:
-                page.keyboard.press("Enter")
-            page.wait_for_timeout(3000)
-
-            # 兜底：如果没拦截到候选，点击首个搜索联想条目
-            if not candidates:
-                try:
-                    link = page.locator("a").filter(has_text=q[:2]).first
-                    if link.is_visible():
-                        link.click()
-                        page.wait_for_timeout(2000)
-                except Exception:
-                    pass
-
-            browser.close()
+                        # 兜底：若 Playwright 未捕获到检索结果且未触发人机验证，点击首个联想条目
+                        if not pw_candidates and not state["captcha"]:
+                            try:
+                                link = page.locator("a").filter(has_text=q[:2]).first
+                                if link.count() > 0 and link.is_visible():
+                                    link.click()
+                                    _wait_until(page, lambda: len(pw_candidates) > 0 or state["captcha"], max_ms=2500)
+                            except Exception:
+                                pass
+                    finally:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
     except Exception as e:
         if logger:
             logger(f"搜索候选异常: {e}")
 
-    # 去重并排序（有 UID 或详细地址的排在前面）
-    unique = []
-    seen = set()
-    # 优先保留有 UID 的
-    candidates.sort(key=lambda x: (1 if x.get("uid") else 0), reverse=True)
-    for c in candidates:
-        k = c["name"]
-        if k not in seen:
-            seen.add(k)
-            unique.append(c)
+    candidates.extend(pw_candidates)
+    unique = _deduplicate_candidates(candidates)
 
-    if unique:
+    if use_cache and unique and pw_candidates:
         _set_cache("search", q, unique)
     return unique
 
@@ -328,7 +455,10 @@ def extract_single_aoi(
     uid: Optional[str] = None,
     headless: bool = True,
     debug: bool = False,
-    logger=None
+    logger=None,
+    use_cache: bool = True,
+    timeout_ms: int = 25000,
+    user_data_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     提取单个地点的 AOI 轮廓及周边 POI
@@ -347,131 +477,155 @@ def extract_single_aoi(
     }
 
     cache_key = f"{place_name}_{uid or ''}"
-    cached = _get_cache("extract", cache_key)
-    if cached and cached.get("success"):
-        if logger:
-            logger(f"命中本地提取缓存: {place_name}")
-        return cached
+    if use_cache:
+        cached = _get_cache("extract", cache_key)
+        if cached and cached.get("success"):
+            if logger:
+                logger(f"命中本地提取缓存: {place_name}")
+            return cached
 
-    captured = {
+    captured: Dict[str, Any] = {
         "geo": None,
         "uid": uid,
         "detail_json": None,
-        "all_json_responses": []
+        "all_json_responses": [],
+        "captcha_hit": False,
+        "search_seen": False,
     }
 
     if logger:
         logger(f"开始提取 [{place_name}] (UID: {uid or '待检索'})...")
 
     try:
-        with sync_playwright() as p:
-            browser = _launch_browser(p, headless=headless)
-            context = _create_context(browser)
-            page = context.new_page()
-            _add_anti_detect_script(page)
-
-            def on_resp(response):
-                url = response.url
-                # 捕获详情响应
-                if "detailConInfo" in url or "qt=ext" in url or "qt=inf" in url:
+        with _CRAWL_LOCK:
+            with sync_playwright() as p:
+                with _open_browser_context(p, headless=headless, user_data_dir=user_data_dir) as context:
+                    page = context.new_page()
+                    _add_anti_detect_script(page)
                     try:
-                        data = response.json()
-                        captured["all_json_responses"].append(data)
-                        geo = extract_geo_from_detail_json(data)
-                        if geo and not captured["geo"]:
-                            captured["geo"] = geo
-                            if logger:
-                                logger(f"成功拦截到 AOI 轮廓数据!")
-                        if not captured["detail_json"]:
-                            captured["detail_json"] = data
-                    except Exception:
-                        pass
-
-                # 捕获搜索响应以获取 UID
-                if "qt=s" in url and not captured["uid"]:
-                    try:
-                        data = response.json()
-                        captured["all_json_responses"].append(data)
-                        cands = extract_candidates_from_search_json(data)
-                        if cands and cands[0].get("uid"):
-                            captured["uid"] = cands[0]["uid"]
-                            if logger:
-                                logger(f"从搜索结果获取到 UID: {captured['uid']}")
-                    except Exception:
-                        pass
-
-            page.on("response", on_resp)
-            page.goto("https://map.baidu.com/", wait_until="domcontentloaded", timeout=20000)
-            page.wait_for_timeout(1000)
-
-            # 搜索框输入
-            sb = page.locator("#sole-input")
-            sb.wait_for(state="visible", timeout=8000)
-            sb.click()
-            page.wait_for_timeout(200)
-            sb.fill(place_name)
-            page.wait_for_timeout(300)
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(3500)
-
-            target_uid = captured["uid"] or uid
-
-            # 若有 UID 且未直接拿到 geo，发起直接请求
-            if target_uid and not captured["geo"]:
-                api_url = (
-                    f"https://map.baidu.com/?uid={target_uid}"
-                    f"&ugc_type=3&ugc_ver=1&qt=detailConInfo&device_ratio=1&compat=1"
-                )
-                if logger:
-                    logger(f"请求详情 API: uid={target_uid}")
-
-                for attempt in range(2):
-                    try:
-                        resp = context.request.get(api_url, timeout=12000)
-                        if resp.ok:
-                            data = resp.json()
-                            captured["all_json_responses"].append(data)
-                            geo = extract_geo_from_detail_json(data)
-                            if geo:
-                                captured["geo"] = geo
-                                captured["detail_json"] = data
-                                break
-                    except Exception:
-                        page.wait_for_timeout(800)
-
-                # 页面内 fetch 兜底
-                if not captured["geo"]:
-                    for attempt in range(2):
-                        js_code = (
-                            f"fetch('{api_url}')"
-                            f".then(r => r.text())"
-                            f".catch(e => 'FETCH_ERROR')"
-                        )
-                        raw_str = page.evaluate(js_code)
-                        if raw_str and not raw_str.startswith("FETCH_ERROR"):
+                        def on_resp(response):
+                            url = response.url
+                            is_search = _is_search_url(url)
+                            is_detail = _is_detail_url(url)
+                            if not (is_search or is_detail):
+                                return
                             try:
-                                data = json.loads(raw_str)
-                                captured["all_json_responses"].append(data)
+                                data = response.json()
+                            except Exception:
+                                return
+
+                            if is_search:
+                                captured["search_seen"] = True
+                            if _has_captcha_flag(data):
+                                captured["captcha_hit"] = True
+                                return
+
+                            captured["all_json_responses"].append(data)
+
+                            # 搜索响应(qt=s)与详情响应均可能携带多边形 guoke_geo / profile_geo
+                            if not captured["geo"]:
                                 geo = extract_geo_from_detail_json(data)
-                                if geo:
+                                if geo and is_polygon_geo(geo):
                                     captured["geo"] = geo
                                     captured["detail_json"] = data
+                                    if logger:
+                                        logger("成功拦截到 AOI 轮廓数据!")
+
+                            if is_search and not captured["uid"]:
+                                cands = extract_candidates_from_search_json(data)
+                                if cands and cands[0].get("uid"):
+                                    captured["uid"] = cands[0]["uid"]
+                                    if logger:
+                                        logger(f"从搜索结果获取到 UID: {captured['uid']}")
+
+                        page.on("response", on_resp)
+
+                        def _try_fetch_detail_by_uid(target_uid: str) -> None:
+                            api_url = (
+                                f"https://map.baidu.com/?uid={target_uid}"
+                                f"&ugc_type=3&ugc_ver=1&qt=detailConInfo&device_ratio=1&compat=1"
+                            )
+                            if logger:
+                                logger(f"请求详情 API: uid={target_uid}")
+
+                            for _attempt in range(2):
+                                if captured["geo"] or captured["captcha_hit"]:
                                     break
+                                try:
+                                    resp = context.request.get(api_url, timeout=12000)
+                                    if resp.ok:
+                                        data = resp.json()
+                                        if _has_captcha_flag(data):
+                                            captured["captcha_hit"] = True
+                                            break
+                                        captured["all_json_responses"].append(data)
+                                        geo = extract_geo_from_detail_json(data)
+                                        if geo and is_polygon_geo(geo):
+                                            captured["geo"] = geo
+                                            captured["detail_json"] = data
+                                            break
+                                except Exception:
+                                    page.wait_for_timeout(500)
+
+                            if not captured["geo"] and not captured["captcha_hit"]:
+                                raw_str = page.evaluate(
+                                    "url => fetch(url).then(r => r.text()).catch(() => 'FETCH_ERROR')",
+                                    api_url,
+                                )
+                                if raw_str and not raw_str.startswith("FETCH_ERROR"):
+                                    try:
+                                        data = json.loads(raw_str)
+                                        if _has_captcha_flag(data):
+                                            captured["captcha_hit"] = True
+                                        else:
+                                            captured["all_json_responses"].append(data)
+                                            geo = extract_geo_from_detail_json(data)
+                                            if geo and is_polygon_geo(geo):
+                                                captured["geo"] = geo
+                                                captured["detail_json"] = data
+                                    except Exception:
+                                        pass
+
+                        # 若已有 UID，先快速拿会话 Cookie 再查 detailConInfo；若未拿到或触发详情风控，再走搜索框(qt=s)
+                        if uid:
+                            try:
+                                page.goto("https://map.baidu.com/", wait_until="domcontentloaded", timeout=timeout_ms)
                             except Exception:
                                 pass
-                        page.wait_for_timeout(1000)
+                            _try_fetch_detail_by_uid(uid)
 
-            # 兜底：点击搜索结果第一个条目
-            if not captured["geo"]:
-                try:
-                    link = page.locator("a").filter(has_text=place_name[:2]).first
-                    if link.is_visible():
-                        link.click()
-                        page.wait_for_timeout(3000)
-                except Exception:
-                    pass
+                        if not captured["geo"]:
+                            # 搜索框 qt=s 对未登录会话通常无 detailConInfo 的人机限制，重置详情标记后执行搜索
+                            captured["captcha_hit"] = False
+                            _submit_baidu_search(page, place_name, timeout_ms=timeout_ms)
+                            _wait_until(
+                                page,
+                                lambda: bool(captured["geo"]) or captured["search_seen"] or captured["captcha_hit"],
+                                max_ms=5000,
+                            )
 
-            browser.close()
+                        target_uid = captured["uid"] or uid
+                        if target_uid and not captured["geo"] and not captured["captcha_hit"]:
+                            _try_fetch_detail_by_uid(target_uid)
+
+                        # 兜底：点击搜索结果第一个条目触发详情加载
+                        if not captured["geo"] and not captured["captcha_hit"]:
+                            try:
+                                link = page.locator("a").filter(has_text=place_name[:2]).first
+                                if link.count() > 0 and link.is_visible():
+                                    link.click()
+                                    _wait_until(
+                                        page,
+                                        lambda: bool(captured["geo"]) or captured["captcha_hit"],
+                                        max_ms=3000,
+                                    )
+                            except Exception:
+                                pass
+                    finally:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
     except Exception as e:
         result["error"] = f"浏览器自动化运行异常: {str(e)}"
         if logger:
@@ -525,7 +679,10 @@ def extract_single_aoi(
         except Exception as e:
             result["error"] = f"坐标转换异常: {str(e)}"
     else:
-        result["error"] = "未能从百度地图详情中获取到 guoke_geo 建筑轮廓数据（可能该地点无官方 AOI 边界）"
+        if captured["captcha_hit"]:
+            result["error"] = "百度地图触发人机验证（need_recaptcha），请稍后重试或使用 --show 手动检查"
+        else:
+            result["error"] = "未能从百度地图详情中获取到 guoke_geo 建筑轮廓数据（可能该地点无官方 AOI 边界）"
         if unique_pois:
             # 尽管没有 AOI，但如果拿到了 POI，设定首个 POI 为主 POI
             result["main_poi"] = unique_pois[0]
@@ -533,7 +690,7 @@ def extract_single_aoi(
     if logger:
         logger(f"[{place_name}] 处理完成: {'成功' if result['success'] else '失败 - ' + result['error']}")
 
-    if result["success"]:
+    if use_cache and result["success"]:
         _set_cache("extract", cache_key, result)
 
     return result
@@ -550,8 +707,10 @@ def extract_community_aoi(place_name: str,
                           uid: Optional[str] = None,
                           headless: bool = True,
                           delay_s: float = 2.5,
-                          max_retries: int = 3,
-                          logger=None) -> Dict[str, Any]:
+                          max_retries: int = 2,
+                          logger=None,
+                          use_cache: bool = True,
+                          user_data_dir: Optional[str] = None) -> Dict[str, Any]:
     """
     提取住宅小区的真实边界与建筑轮廓。
 
@@ -571,105 +730,121 @@ def extract_community_aoi(place_name: str,
     }
 
     cache_key = f"community_{place_name}_{uid or ''}"
-    cached = _get_cache("community", cache_key)
-    if cached is not None:
-        _log(f"[cache] 命中缓存: {place_name}")
-        return cached
+    if use_cache:
+        cached = _get_cache("community", cache_key)
+        if cached and cached.get("success"):
+            _log(f"[cache] 命中缓存: {place_name}")
+            return cached
 
     from core.converter import extract_buildings_from_detail_json, extract_belong_aoi, parse_wkt_polygon, merge_building_polygons
 
-    captured = {"uid": uid, "buildings": [], "captcha_hits": 0}
+    captured: Dict[str, Any] = {
+        "uid": uid,
+        "buildings": [],
+        "belong_aoi": "",
+        "captcha_hits": 0,
+        "search_seen": False,
+    }
 
     try:
-        with sync_playwright() as p:
-            browser = _launch_browser(p, headless=headless)
-            context = _create_context(browser)
-            page = context.new_page()
-            _add_anti_detect_script(page)
-
-            def _collect_from_json(d: Any) -> None:
-                """任何响应里都尝试收集建筑与 belong_aoi，不挑接口形态"""
-                try:
-                    captured["buildings"].extend(extract_buildings_from_detail_json(d))
-                except Exception:
-                    pass
-
-            def on_resp(response):
-                url = response.url
-                try:
-                    if "qt=s" in url and not captured["uid"]:
-                        data = response.json()
-                        cands = extract_candidates_from_search_json(data)
-                        if cands and cands[0].get("uid"):
-                            captured["uid"] = cands[0]["uid"]
-                            _log(f"从搜索结果获取到 UID: {captured['uid']}")
-                        _collect_from_json(data)
-                    elif any(t in url for t in ("detailConInfo", "qt=ext", "qt=inf", "qt=con", "qt=cur")):
-                        data = response.json()
-                        _collect_from_json(data)
-                        anti = (data.get("result") or {}).get("anti_session") or {}
-                        if anti.get("need_recaptcha"):
-                            captured["captcha_hits"] += 1
-                except Exception:
-                    pass
-
-            page.on("response", on_resp)
-            page.goto("https://map.baidu.com/", wait_until="domcontentloaded", timeout=20000)
-            page.wait_for_timeout(1000)
-
-            sb = page.locator("#sole-input")
-            sb.wait_for(state="visible", timeout=8000)
-            sb.click()
-            page.wait_for_timeout(200)
-            sb.fill(place_name)
-            page.wait_for_timeout(300)
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(3500)
-
-            target_uid = captured["uid"] or uid
-
-            def fetch_detail(u: str) -> Optional[Dict[str, Any]]:
-                api_url = (
-                    f"https://map.baidu.com/?uid={u}"
-                    f"&ugc_type=3&ugc_ver=1&qt=detailConInfo&device_ratio=1&compat=1"
-                )
-                for attempt in range(max_retries):
+        with _CRAWL_LOCK:
+            with sync_playwright() as p:
+                with _open_browser_context(p, headless=headless, user_data_dir=user_data_dir) as context:
+                    page = context.new_page()
+                    _add_anti_detect_script(page)
                     try:
-                        resp = context.request.get(api_url, timeout=15000)
-                        if resp.ok:
-                            data = resp.json()
-                            _collect_from_json(data)
-                            anti = (data.get("result") or {}).get("anti_session") or {}
-                            if anti.get("need_recaptcha"):
-                                captured["captcha_hits"] += 1
-                                _log(f"[warn] 触发风控，退避 {delay_s * 2:.0f}s 后重试 ({attempt + 1}/{max_retries})")
-                                page.wait_for_timeout(int(delay_s * 2 * 1000))
-                                continue
-                            return data
-                    except Exception:
-                        page.wait_for_timeout(1200)
-                return None
+                        def _collect_from_json(d: Any) -> None:
+                            """任何响应里都尝试收集建筑与 belong_aoi，不挑接口形态"""
+                            try:
+                                captured["buildings"].extend(extract_buildings_from_detail_json(d))
+                            except Exception:
+                                pass
+                            if not captured["belong_aoi"]:
+                                try:
+                                    baoi = extract_belong_aoi(d)
+                                    if baoi:
+                                        captured["belong_aoi"] = baoi
+                                except Exception:
+                                    pass
 
-            if target_uid:
-                _log(f"请求小区详情: uid={target_uid}")
-                page.wait_for_timeout(int(delay_s * 1000))
-                fetch_detail(target_uid)
+                        def on_resp(response):
+                            url = response.url
+                            try:
+                                if _is_search_url(url):
+                                    captured["search_seen"] = True
+                                    data = response.json()
+                                    if _has_captcha_flag(data):
+                                        captured["captcha_hits"] += 1
+                                        return
+                                    if not captured["uid"]:
+                                        cands = extract_candidates_from_search_json(data)
+                                        if cands and cands[0].get("uid"):
+                                            captured["uid"] = cands[0]["uid"]
+                                            _log(f"从搜索结果获取到 UID: {captured['uid']}")
+                                    _collect_from_json(data)
+                                elif _is_detail_url(url):
+                                    data = response.json()
+                                    if _has_captcha_flag(data):
+                                        captured["captcha_hits"] += 1
+                                        return
+                                    _collect_from_json(data)
+                            except Exception:
+                                pass
 
-            aoi_uid = ""
-            for b in captured["buildings"]:
-                if b.get("belong_aoi"):
-                    aoi_uid = b["belong_aoi"]
-                    break
+                        page.on("response", on_resp)
+                        _submit_baidu_search(page, place_name)
+                        _wait_until(
+                            page,
+                            lambda: captured["search_seen"] or len(captured["buildings"]) > 0 or captured["captcha_hits"] > 0,
+                            max_ms=5000,
+                        )
 
-            if not aoi_uid and target_uid:
-                aoi_uid = target_uid  # 有的小区自身就是 AOI 级条目
+                        target_uid = captured["uid"] or uid
 
-            if aoi_uid and aoi_uid != target_uid:
-                _log(f"发现 AOI 组: {aoi_uid}，拉取整组建筑…")
-                page.wait_for_timeout(int(delay_s * 1000))
-                fetch_detail(aoi_uid)
+                        def fetch_detail(u: str) -> Optional[Dict[str, Any]]:
+                            api_url = (
+                                f"https://map.baidu.com/?uid={u}"
+                                f"&ugc_type=3&ugc_ver=1&qt=detailConInfo&device_ratio=1&compat=1"
+                            )
+                            for _attempt in range(max_retries):
+                                try:
+                                    resp = context.request.get(api_url, timeout=15000)
+                                    if resp.ok:
+                                        data = resp.json()
+                                        if _has_captcha_flag(data):
+                                            captured["captcha_hits"] += 1
+                                            _log("[warn] detailConInfo 触发百度人机验证（need_recaptcha），停止继续重试该接口")
+                                            return None
+                                        _collect_from_json(data)
+                                        return data
+                                except Exception:
+                                    page.wait_for_timeout(800)
+                            return None
 
-            browser.close()
+                        if target_uid and not captured["captcha_hits"]:
+                            _log(f"请求小区详情: uid={target_uid}")
+                            page.wait_for_timeout(int(delay_s * 1000))
+                            fetch_detail(target_uid)
+
+                        aoi_uid = captured["belong_aoi"]
+                        if not aoi_uid:
+                            for b in captured["buildings"]:
+                                if b.get("belong_aoi"):
+                                    aoi_uid = b["belong_aoi"]
+                                    break
+
+                        if not aoi_uid and target_uid:
+                            aoi_uid = target_uid  # 有的小区自身就是 AOI 级条目
+
+                        if aoi_uid and aoi_uid != target_uid and not captured["captcha_hits"]:
+                            _log(f"发现 AOI 组: {aoi_uid}，拉取整组建筑…")
+                            page.wait_for_timeout(int(delay_s * 1000))
+                            fetch_detail(aoi_uid)
+                    finally:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
     except Exception as e:
         result["error"] = f"浏览器自动化运行异常: {str(e)}"
         _log(result["error"])
@@ -685,7 +860,7 @@ def extract_community_aoi(place_name: str,
             unique.append(b)
 
     if captured["captcha_hits"] and not unique:
-        result["error"] = "百度风控拦截（need_recaptcha），未取到建筑数据。请增大 delay_s 或稍后重试。"
+        result["error"] = "百度风控拦截（need_recaptcha），未取到建筑数据。请稍后重试或使用 --show 手动检查。"
         _log(result["error"])
         return result
 
@@ -711,6 +886,10 @@ def extract_community_aoi(place_name: str,
     result["success"] = len(merged) > 0
     if not result["success"]:
         result["error"] = "建筑轮廓合并失败"
+    elif captured["captcha_hits"]:
+        result["warning"] = "detailConInfo 触发百度人机验证，当前结果为搜索响应中的部分建筑轮廓"
+        _log(f"[warn] {result['warning']}")
 
-    _set_cache("community", cache_key, result)
+    if use_cache and result["success"] and not captured["captcha_hits"]:
+        _set_cache("community", cache_key, result)
     return result

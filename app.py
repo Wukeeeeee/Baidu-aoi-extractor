@@ -20,8 +20,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import pandas as pd
 
-from core.crawler import search_place_candidates, extract_single_aoi
+from core.crawler import (
+    search_place_candidates,
+    extract_single_aoi,
+    extract_community_aoi,
+    _PROFILE_DIR,
+)
 from core.exporter import (
+    sanitize_filename,
     export_aoi_geojson,
     export_aoi_shp,
     export_aoi_csv,
@@ -29,6 +35,7 @@ from core.exporter import (
     export_pois_csv,
     export_pois_shp,
     export_summary_excel,
+    export_rings_geojson,
 )
 
 app = FastAPI(title="Baidu AOI Extractor")
@@ -48,17 +55,30 @@ os.makedirs(_OUTPUT_DIR, exist_ok=True)
 
 class SearchRequest(BaseModel):
     query: str
+    use_cache: bool = True
+    use_profile: bool = False
 
 
 class ExtractSingleRequest(BaseModel):
     name: str
     uid: Optional[str] = None
     headless: bool = True
+    use_cache: bool = True
+    use_profile: bool = False
+
+
+class ExtractCommunityRequest(BaseModel):
+    name: str
+    uid: Optional[str] = None
+    headless: bool = True
+    delay_s: float = 2.5
+    use_cache: bool = True
+    use_profile: bool = False
 
 
 class ExportItemRequest(BaseModel):
     task: Dict[str, Any]
-    type: str  # 'aoi', 'pois', 'main_poi'
+    type: str  # 'aoi', 'pois', 'main_poi', 'community'
 
 
 class ExportSummaryRequest(BaseModel):
@@ -74,20 +94,75 @@ async def index():
     return "<h1>Web UI not found.</h1>"
 
 
+@app.get("/api/health")
+def api_health():
+    import importlib.util
+
+    output_writable = False
+    try:
+        os.makedirs(_OUTPUT_DIR, exist_ok=True)
+        probe = os.path.join(_OUTPUT_DIR, ".healthcheck_tmp")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        output_writable = True
+    except Exception:
+        output_writable = False
+
+    return {
+        "status": "ok",
+        "version": "2.3",
+        "output_dir": os.path.abspath(_OUTPUT_DIR),
+        "output_writable": output_writable,
+        "playwright_ready": bool(importlib.util.find_spec("playwright")),
+        "profile_dir": os.path.abspath(_PROFILE_DIR),
+        "profile_exists": os.path.isdir(_PROFILE_DIR),
+    }
+
+
 @app.post("/api/search")
 def api_search(req: SearchRequest):
-    candidates = search_place_candidates(req.query, headless=True)
-    return {"success": True, "candidates": candidates}
+    try:
+        profile_dir = _PROFILE_DIR if req.use_profile else None
+        candidates = search_place_candidates(
+            req.query, headless=True, use_cache=req.use_cache, user_data_dir=profile_dir
+        )
+        return {"success": True, "candidates": candidates}
+    except Exception as e:
+        return {"success": False, "candidates": [], "error": str(e)}
 
 
 @app.post("/api/extract-single")
 def api_extract_single(req: ExtractSingleRequest):
-    result = extract_single_aoi(
-        place_name=req.name,
-        uid=req.uid,
-        headless=req.headless
-    )
-    return result
+    try:
+        profile_dir = _PROFILE_DIR if req.use_profile else None
+        result = extract_single_aoi(
+            place_name=req.name,
+            uid=req.uid,
+            headless=req.headless,
+            use_cache=req.use_cache,
+            user_data_dir=profile_dir,
+        )
+        return result
+    except Exception as e:
+        return {"success": False, "name": req.name, "error": str(e)}
+
+
+@app.post("/api/extract-community")
+def api_extract_community(req: ExtractCommunityRequest):
+    try:
+        profile_dir = _PROFILE_DIR if req.use_profile else None
+        result = extract_community_aoi(
+            place_name=req.name,
+            uid=req.uid,
+            headless=req.headless,
+            delay_s=req.delay_s,
+            use_cache=req.use_cache,
+            user_data_dir=profile_dir,
+        )
+        return result
+    except Exception as e:
+        return {"success": False, "name": req.name, "error": str(e)}
 
 
 @app.post("/api/import-excel")
@@ -143,9 +218,12 @@ def api_export_item(req: ExportItemRequest):
     task = req.task
     exp_type = req.type
     place_name = task.get("name", "未命名地点")
-    safe_name = "".join([c for c in place_name if c not in r'\/:*?"<>|']).strip()
+    safe_name = sanitize_filename(place_name, fallback="未命名地点")
 
-    target_dir = os.path.join(_OUTPUT_DIR, safe_name)
+    base_out = os.path.abspath(_OUTPUT_DIR)
+    target_dir = os.path.abspath(os.path.join(base_out, safe_name))
+    if os.path.commonpath([base_out, target_dir]) != base_out or target_dir == base_out:
+        return {"success": False, "error": "非法导出路径"}
     os.makedirs(target_dir, exist_ok=True)
 
     try:
@@ -153,27 +231,72 @@ def api_export_item(req: ExportItemRequest):
             pts = task.get("wgs84_points", [])
             if not pts:
                 return {"success": False, "error": "该记录无 AOI 多边形数据"}
-            export_aoi_geojson(pts, safe_name, os.path.join(target_dir, f"{safe_name}_AOI范围.geojson"))
-            export_aoi_csv(pts, os.path.join(target_dir, f"{safe_name}_AOI范围.csv"))
-            export_aoi_shp(pts, safe_name, os.path.join(target_dir, f"{safe_name}_AOI范围.shp"))
+            g_ok = export_aoi_geojson(pts, safe_name, os.path.join(target_dir, f"{safe_name}_AOI范围.geojson"))
+            c_ok = export_aoi_csv(pts, os.path.join(target_dir, f"{safe_name}_AOI范围.csv"))
+            s_ok = export_aoi_shp(pts, safe_name, os.path.join(target_dir, f"{safe_name}_AOI范围.shp"))
+            if not (g_ok and c_ok and s_ok):
+                return {"success": False, "error": "AOI 文件写入未全部成功"}
 
         elif exp_type == "pois":
             pois = task.get("pois", [])
             if not pois:
                 return {"success": False, "error": "该记录无周边 POI 数据"}
-            export_pois_csv(pois, os.path.join(target_dir, f"{safe_name}_POI点.csv"))
-            export_pois_shp(pois, os.path.join(target_dir, f"{safe_name}_POI点.shp"))
+            c_ok = export_pois_csv(pois, os.path.join(target_dir, f"{safe_name}_POI点.csv"))
+            s_ok = export_pois_shp(pois, os.path.join(target_dir, f"{safe_name}_POI点.shp"))
+            if not (c_ok and s_ok):
+                return {"success": False, "error": "周边 POI 文件写入失败"}
 
         elif exp_type == "main_poi":
             main_p = task.get("main_poi")
-            if not main_p or main_p.get("longitude") is None:
+            if not main_p or main_p.get("longitude") is None or main_p.get("latitude") is None:
                 return {"success": False, "error": "该记录无核心 POI 点位坐标"}
-            export_main_poi_csv(
+            m_ok = export_main_poi_csv(
                 name=main_p.get("name", safe_name),
                 lon=float(main_p["longitude"]),
                 lat=float(main_p["latitude"]),
                 output_path=os.path.join(target_dir, f"{safe_name}_该点POI.csv")
             )
+            if not m_ok:
+                return {"success": False, "error": "核心 POI CSV 写入失败"}
+        elif exp_type == "community":
+            boundary = task.get("boundary") or []
+            buildings = task.get("buildings") or []
+            if not boundary and not buildings:
+                return {"success": False, "error": "该记录无小区边界或建筑轮廓数据"}
+            provenance = {
+                "source": "baidu_map_web_detail.guoke_geo_bud",
+                "tool": "baidu-aoi-extractor-web",
+                "collected_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "uid": task.get("uid", ""),
+                "aoi_uid": task.get("aoi_uid", ""),
+            }
+            wrote_any = False
+            if boundary:
+                b_ok = export_rings_geojson(
+                    boundary,
+                    place_name,
+                    os.path.join(target_dir, f"{safe_name}_小区边界.geojson"),
+                    ftype="Community_Boundary",
+                    provenance=provenance,
+                )
+                if not b_ok:
+                    return {"success": False, "error": "小区边界 GeoJSON 写入失败"}
+                wrote_any = True
+            if buildings:
+                bld_ok = export_rings_geojson(
+                    buildings,
+                    place_name,
+                    os.path.join(target_dir, f"{safe_name}_建筑轮廓.geojson"),
+                    ftype="Building_Footprint",
+                    provenance=provenance,
+                )
+                if not bld_ok:
+                    return {"success": False, "error": "建筑轮廓 GeoJSON 写入失败"}
+                wrote_any = True
+            if not wrote_any:
+                return {"success": False, "error": "未能写入任何小区矢量文件"}
+        else:
+            return {"success": False, "error": f"不支持的导出类型: {exp_type}"}
 
         return {"success": True, "output_path": target_dir}
     except Exception as e:
@@ -187,10 +310,12 @@ def api_export_summary(req: ExportSummaryRequest):
     for t in tasks:
         records.append({
             "地点名称": t.get("name", ""),
+            "提取模式": "小区模式" if t.get("mode") == "community" else "AOI模式",
             "UID": t.get("uid", ""),
             "地址": t.get("address", ""),
             "提取状态": t.get("status", ""),
             "AOI顶点数": t.get("points_count", 0),
+            "建筑轮廓数": t.get("buildings_count", 0),
             "周边POI数": t.get("pois_count", 0),
             "经度(WGS84)": t.get("main_poi", {}).get("longitude", "") if t.get("main_poi") else "",
             "纬度(WGS84)": t.get("main_poi", {}).get("latitude", "") if t.get("main_poi") else "",
@@ -201,7 +326,8 @@ def api_export_summary(req: ExportSummaryRequest):
     out_file = os.path.join(_OUTPUT_DIR, f"AOI导出汇总_{ts}.xlsx")
     ok = export_summary_excel(records, out_file)
     if ok:
-        return {"success": True, "output_path": out_file}
+        actual_file = out_file if os.path.exists(out_file) else out_file.replace(".xlsx", ".csv")
+        return {"success": True, "output_path": actual_file}
     return {"success": False, "error": "汇总表生成失败"}
 
 

@@ -76,12 +76,20 @@ python app.py
 # 单地点提取
 python aoi_extractor.py "广州塔"
 
-# 显示浏览器执行（非无头模式）
-python aoi_extractor.py "广州塔" --show
+# 住宅小区边界与建筑轮廓模式
+python aoi_extractor.py "望京西园三区" --community --delay 2.5
+
+# 忽略本地缓存并复用浏览器登录态目录 (.browser_profile)
+python aoi_extractor.py "广州塔" --no-cache --profile
+
+# 显示浏览器执行（非无头模式，可配合 --profile 登录百度地图降低风控）
+python aoi_extractor.py "广州塔" --show --profile
 
 # 自定义导出路径
 python aoi_extractor.py "清华大学" --out ./my_outputs
 ```
+
+Web 服务健康检查：`GET /api/health`（返回服务版本、导出目录可写性、Playwright 与 `.browser_profile` 状态）。
 
 ### 目录结构
 

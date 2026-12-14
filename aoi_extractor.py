@@ -16,12 +16,15 @@ import time
 import argparse
 
 # 确保控制台中文输出正常
-if sys.platform == "win32" and not os.environ.get("PYCHARM_HOSTED"):
-    import io
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
-from core.crawler import extract_single_aoi
+from core.crawler import extract_single_aoi, _PROFILE_DIR
 from core.exporter import (
+    sanitize_filename,
     export_aoi_geojson,
     export_aoi_shp,
     export_aoi_csv,
@@ -42,6 +45,11 @@ def main():
                         help="住宅小区模式：提取 guoke_geo_bud 建筑轮廓并合并为小区边界（GeoJSON）")
     parser.add_argument("--delay", type=float, default=2.5,
                         help="社区模式请求间隔秒数（防风控，默认 2.5s）")
+    parser.add_argument("--no-cache", action="store_true", help="忽略本地缓存，强制实时请求")
+    parser.add_argument("--profile", action="store_true",
+                        help="启用持久化浏览器配置目录(.browser_profile)，可配合 --show 保留登录态以降低详情接口风控")
+    parser.add_argument("--profile-dir", default=None,
+                        help="自定义浏览器持久化配置目录（默认 .browser_profile）")
     args = parser.parse_args()
 
     place = args.place
@@ -52,8 +60,9 @@ def main():
         print("错误: 地点名称不能为空")
         sys.exit(1)
 
-    safe_name = "".join([c for c in place if c not in r'\/:*?"<>|']).strip()
+    safe_name = sanitize_filename(place)
     out_dir = os.path.join(args.out, safe_name)
+    profile_dir = args.profile_dir or (_PROFILE_DIR if args.profile else None)
 
     if args.community:
         from core.crawler import extract_community_aoi
@@ -68,10 +77,15 @@ def main():
             headless=not args.show,
             delay_s=args.delay,
             logger=print,
+            use_cache=not args.no_cache,
+            user_data_dir=profile_dir,
         )
         if not res.get("success"):
             print(f"\n[FAIL] 提取失败: {res.get('error', '未知错误')}")
             sys.exit(1)
+
+        if res.get("warning"):
+            print(f"[WARN] {res['warning']}")
 
         os.makedirs(out_dir, exist_ok=True)
         provenance = {
@@ -83,10 +97,12 @@ def main():
         }
         boundary_path = os.path.join(out_dir, f"{safe_name}_小区边界.geojson")
         buildings_path = os.path.join(out_dir, f"{safe_name}_建筑轮廓.geojson")
-        export_rings_geojson(res["boundary"], place, boundary_path,
-                             ftype="Community_Boundary", provenance=provenance)
-        export_rings_geojson(res["buildings"], place, buildings_path,
-                             ftype="Building_Footprint", provenance=provenance)
+        if not export_rings_geojson(res["boundary"], place, boundary_path,
+                                    ftype="Community_Boundary", provenance=provenance):
+            print("[WARN] 小区边界 GeoJSON 导出失败")
+        if not export_rings_geojson(res["buildings"], place, buildings_path,
+                                    ftype="Building_Footprint", provenance=provenance):
+            print("[WARN] 建筑轮廓 GeoJSON 导出失败")
 
         print(f"\n==================================================")
         print(f"  [DONE] 小区边界提取完成!")
@@ -105,15 +121,15 @@ def main():
         uid=args.uid,
         headless=not args.show,
         debug=args.debug,
-        logger=print
+        logger=print,
+        use_cache=not args.no_cache,
+        user_data_dir=profile_dir,
     )
 
     if not res.get("success"):
         print(f"\n[FAIL] 提取失败: {res.get('error', '未知错误')}")
         sys.exit(1)
 
-    safe_name = "".join([c for c in place if c not in r'\/:*?"<>|']).strip()
-    out_dir = os.path.join(args.out, safe_name)
     os.makedirs(out_dir, exist_ok=True)
 
     pts = res["wgs84_points"]
@@ -125,9 +141,12 @@ def main():
     shp_path = os.path.join(out_dir, f"{safe_name}_AOI范围.shp")
     csv_path = os.path.join(out_dir, f"{safe_name}_AOI范围.csv")
 
-    export_aoi_geojson(pts, safe_name, geojson_path)
-    export_aoi_shp(pts, safe_name, shp_path)
-    export_aoi_csv(pts, csv_path)
+    if not export_aoi_geojson(pts, safe_name, geojson_path):
+        print("[WARN] GeoJSON 导出失败")
+    if not export_aoi_shp(pts, safe_name, shp_path):
+        print("[WARN] Shapefile 导出失败")
+    if not export_aoi_csv(pts, csv_path):
+        print("[WARN] CSV 导出失败")
 
     if pois:
         poi_csv = os.path.join(out_dir, f"{safe_name}_POI点.csv")

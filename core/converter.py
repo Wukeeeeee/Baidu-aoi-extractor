@@ -14,6 +14,11 @@ A = 6378245.0  # 椭球长半轴
 EE = 0.00669342162296594323  # 椭球偏心率平方
 MC_RADIUS = 6378137.0
 
+try:
+    import transbigdata as _transbigdata
+except ImportError:
+    _transbigdata = None
+
 
 def _out_of_china(lon: float, lat: float) -> bool:
     """判断是否在中国境外"""
@@ -38,12 +43,12 @@ def _transform_lon(x: float, y: float) -> float:
 
 def bd09mc_to_bd09(mc_x: float, mc_y: float) -> Tuple[float, float]:
     """百度墨卡托平面坐标 (BD09MC) 转 百度经纬度 (BD09)"""
-    try:
-        import transbigdata
-        lon, lat = transbigdata.bd09mctobd09(mc_x, mc_y)
-        return float(lon), float(lat)
-    except Exception:
-        pass
+    if _transbigdata is not None:
+        try:
+            lon, lat = _transbigdata.bd09mctobd09(mc_x, mc_y)
+            return float(lon), float(lat)
+        except Exception:
+            pass
 
     lon = (mc_x / MC_RADIUS) * 180.0 / PI
     lat = (2.0 * math.atan(math.exp(mc_y / MC_RADIUS)) - PI / 2.0) * 180.0 / PI
@@ -102,22 +107,22 @@ def smart_convert_coords(x: float, y: float) -> Tuple[float, float]:
     # 1. 正常经纬度 (-180~180, -90~90)
     if -180 <= fx <= 180 and -90 <= fy <= 90:
         return bd09_to_wgs84(fx, fy)
-    # 2. 标准 BD09MC 墨卡托米制坐标 (如 12000000, 2600000)
-    if abs(fx) > 1000000:
+    # 2. 百度 qt=s 返回的 BD09MC 放大 100 倍 (如 1261609486, 262865109)
+    if abs(fx) > 100_000_000:
+        return bd09mc_to_wgs84(fx / 100.0, fy / 100.0)
+    # 3. 标准 BD09MC 墨卡托米制坐标 (如 12000000, 2600000)
+    if abs(fx) > 1_000_000:
         return bd09mc_to_wgs84(fx, fy)
-    # 3. 经纬度放大 100 倍 (如 11331.17, 2310.9)
+    # 4. 经纬度放大 100 倍 (如 11331.17, 2310.9)
     if 5000 <= abs(fx) <= 20000 and 0 <= abs(fy) <= 10000:
         return bd09_to_wgs84(fx / 100.0, fy / 100.0)
-    # 4. 经纬度放大 100000 倍 (如 11331903, 2310933)
-    if 5000000 <= abs(fx) <= 20000000 and 0 <= abs(fy) <= 10000000:
-        return bd09_to_wgs84(fx / 100000.0, fy / 100000.0)
     # 5. 墨卡托缩小 100 倍 (如 126157.58)
     return bd09mc_to_wgs84(fx * 100.0, fy * 100.0)
 
 
-def parse_geo_to_points(geo_str: str) -> List[Tuple[float, float]]:
+def parse_geo_to_rings(geo_str: str) -> List[List[Tuple[float, float]]]:
     """
-    解析百度地图返回的 geo 字符串为墨卡托点列表
+    解析百度地图返回的 geo 字符串为分环墨卡托点列表（保留环边界，避免跨环拉线）。
     常见格式:
       "4|bbox|1-12581487.29,3253725.72,12581483.76,3253588.52;..."
       "1|1|a12623123.12,3456789.01,12623145.23,3456790.12,...;"
@@ -129,30 +134,47 @@ def parse_geo_to_points(geo_str: str) -> List[Tuple[float, float]]:
     parts = geo_str.split("|")
     target_str = parts[2] if len(parts) >= 3 else geo_str
 
-    points = []
-    # 百度多边形各环或要素以分号分隔
-    rings = target_str.split(";")
-    for ring in rings:
-        ring = ring.strip()
+    parsed_rings: List[List[Tuple[float, float]]] = []
+    for raw_ring in target_str.split(";"):
+        ring = raw_ring.strip()
         if not ring:
             continue
         # 去掉环前缀标识 (如 '1-', '2-', 'a', '0-' 等)
-        if "-" in ring:
+        if "-" in ring and ring.split("-", 1)[0].isalnum():
             ring = ring.split("-", 1)[1]
         elif ring and ring[0].isalpha():
             ring = ring[1:]
 
-        # 匹配所有非负/浮点数坐标
-        tokens = re.findall(r"\d+(?:\.\d+)?", ring)
+        tokens = re.findall(r"-?\d+(?:\.\d+)?", ring)
+        ring_pts: List[Tuple[float, float]] = []
         for i in range(0, len(tokens) - 1, 2):
             try:
-                x = float(tokens[i])
-                y = float(tokens[i + 1])
-                points.append((x, y))
-            except Exception:
+                ring_pts.append((float(tokens[i]), float(tokens[i + 1])))
+            except ValueError:
                 continue
+        if ring_pts:
+            parsed_rings.append(ring_pts)
 
-    return points
+    return parsed_rings
+
+
+def parse_geo_to_points(geo_str: str) -> List[Tuple[float, float]]:
+    """
+    解析百度地图返回的 geo 字符串为主环墨卡托点列表。
+    多环时取点数最多的主外环，避免将多环首尾串联成飞线。
+    """
+    rings = parse_geo_to_rings(geo_str)
+    if not rings:
+        return []
+    return max(rings, key=len)
+
+
+def is_polygon_geo(geo_str: str) -> bool:
+    """判断 geo 字符串是否包含有效的多边形轮廓（而非仅 1 个中心点）"""
+    if not geo_str or not isinstance(geo_str, str):
+        return False
+    pts = parse_geo_to_points(geo_str)
+    return len(set(pts)) >= 3
 
 
 def convert_points_to_wgs84(mc_points: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
@@ -278,11 +300,23 @@ def parse_wkt_polygon(wkt: str) -> List[Tuple[float, float]]:
     """
     解析 POLYGON ((x y, x y, ...)) 为 MC 坐标点列表。
     注意 WKT 是「空格分隔 xy、逗号分隔点」，与百度自定义 geo 字符串不同，不能混用。
-    MULTIPOLYGON 时取第一个面。
+    MULTIPOLYGON 时取面积最大的面的外环。
     """
     if not wkt or not isinstance(wkt, str):
         return []
-    m = re.search(r"\(\(([^)]+)\)", wkt)
+    try:
+        from shapely import wkt as _shapely_wkt
+
+        geom = _shapely_wkt.loads(wkt)
+        if geom.geom_type == "Polygon":
+            return [(float(x), float(y)) for x, y in geom.exterior.coords]
+        if geom.geom_type == "MultiPolygon" and geom.geoms:
+            largest = max(geom.geoms, key=lambda g: g.area)
+            return [(float(x), float(y)) for x, y in largest.exterior.coords]
+    except Exception:
+        pass
+
+    m = re.search(r"\(+([^()]+)\)", wkt)
     if not m:
         return []
     pts: List[Tuple[float, float]] = []
@@ -299,7 +333,7 @@ def parse_wkt_polygon(wkt: str) -> List[Tuple[float, float]]:
 def merge_building_polygons(wgs_rings: List[List[Tuple[float, float]]]) -> List[List[Tuple[float, float]]]:
     """
     把多栋建筑轮廓合并为小区边界（shapely unary_union）。
-    返回外环列表（多部件时返回多个环）。合并失败时退化为最长的一个环。
+    返回外环列表（多部件时返回多个环）。合并失败时退化为包含最长环的列表。
     """
     if not wgs_rings:
         return []
@@ -307,7 +341,7 @@ def merge_building_polygons(wgs_rings: List[List[Tuple[float, float]]]) -> List[
         from shapely.geometry import Polygon as _ShapelyPolygon
         from shapely.ops import unary_union
     except ImportError:
-        return max(wgs_rings, key=len)
+        return [max(wgs_rings, key=len)]
 
     geoms = []
     for ring in wgs_rings:

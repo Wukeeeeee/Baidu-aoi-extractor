@@ -4,6 +4,7 @@ GIS 多格式导出模块
 """
 
 import os
+import re
 import csv
 import json
 import time
@@ -11,6 +12,40 @@ from typing import List, Tuple, Dict, Any, Optional
 import pandas as pd
 import geopandas as gpd
 from shapely.geometry import Polygon, Point
+
+
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def sanitize_filename(name: str, fallback: str = "unnamed") -> str:
+    """清理跨平台非法文件名/路径遍历与 Windows 保留设备名"""
+    raw = str(name or "")
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", raw)
+    cleaned = cleaned.replace("..", "").strip(" .")
+    if not cleaned:
+        return fallback
+    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        return f"_{cleaned}"
+    return cleaned[:100]
+
+
+def _repair_polygon(points: List[Tuple[float, float]]):
+    """构造并修复可能自相交的多边形"""
+    pts = list(points)
+    if pts[0] != pts[-1]:
+        pts.append(pts[0])
+    poly = Polygon(pts)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if poly.is_empty:
+        return None
+    if poly.geom_type == "MultiPolygon" and poly.geoms:
+        poly = max(poly.geoms, key=lambda g: g.area)
+    return poly if poly.geom_type == "Polygon" else None
 
 
 WGS84_PRJ_CONTENT = (
@@ -44,12 +79,10 @@ def export_aoi_geojson(points: List[Tuple[float, float]], place_name: str, outpu
     if not points or len(points) < 3:
         return None
 
-    # 闭合多边形检查
-    pts = list(points)
-    if pts[0] != pts[-1]:
-        pts.append(pts[0])
+    poly = _repair_polygon(points)
+    if poly is None:
+        return None
 
-    poly = Polygon(pts)
     gdf = gpd.GeoDataFrame(
         [{"name": place_name, "type": "AOI_Outline", "points_count": len(points)}],
         geometry=[poly],
@@ -71,11 +104,10 @@ def export_aoi_shp(points: List[Tuple[float, float]], place_name: str, output_pa
         return False
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    pts = list(points)
-    if pts[0] != pts[-1]:
-        pts.append(pts[0])
+    poly = _repair_polygon(points)
+    if poly is None:
+        return False
 
-    poly = Polygon(pts)
     gdf = gpd.GeoDataFrame(
         [{"name": place_name[:50], "pts_num": len(points)}],
         geometry=[poly],

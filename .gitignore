@@ -10,6 +10,9 @@ __pycache__/
 .venv/
 venv/
 .cache/
+.browser_profile/
+.pytest_cache/
+.tmp_e2e/
 output/
 
 # .NET / C#

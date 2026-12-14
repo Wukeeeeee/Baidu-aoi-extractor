@@ -189,7 +189,7 @@
           <input type="text" id="singleQueryInput" placeholder="输入地点名称 (如: 广州塔、长沙南站)" 
                  class="input-sm flex-1 text-xs"
                  onkeydown="if(event.key==='Enter') searchSinglePlace()">
-          <button onclick="searchSinglePlace()" class="btn-dark text-xs">
+          <button id="searchSingleBtn" onclick="searchSinglePlace()" class="btn-dark text-xs">
             <span>查询</span>
           </button>
         </div>
@@ -211,11 +211,24 @@
         </div>
         <div class="text-[11px] text-neutral-500 flex justify-between items-center px-0.5">
           <span>支持列: 地点 / name / uid</span>
-          <label class="flex items-center space-x-1 cursor-pointer select-none text-neutral-600">
-            <input type="checkbox" id="autoFirstCandCheckbox" checked class="rounded text-neutral-900 w-3 h-3">
-            <span>自动匹配</span>
-          </label>
+          <span class="text-neutral-400">按所选模式批量提取</span>
         </div>
+      </div>
+
+      <!-- 提取模式与会话持久化设置栏 -->
+      <div class="px-2 py-1.5 border-b border-neutral-200 bg-neutral-50/70 flex items-center justify-between text-[11px]">
+        <div class="flex bg-neutral-200/80 p-0.5 rounded">
+          <button id="modeAoiBtn" onclick="switchExtractMode('aoi')" class="px-1.5 py-0.5 rounded font-medium bg-white text-neutral-900 shadow-xs transition">
+            AOI 轮廓
+          </button>
+          <button id="modeCommunityBtn" onclick="switchExtractMode('community')" class="px-1.5 py-0.5 rounded font-medium text-neutral-600 hover:text-neutral-900 transition">
+            小区边界
+          </button>
+        </div>
+        <label class="flex items-center space-x-1 cursor-pointer select-none text-neutral-600" title="使用 .browser_profile 持久化会话（可先用 CLI --show --profile 登录百度地图降低风控）">
+          <input type="checkbox" id="useProfileCheckbox" onchange="saveState()" class="rounded text-neutral-900 w-3 h-3">
+          <span>复用登录态</span>
+        </label>
       </div>
 
       <!-- 进度指示条 -->
@@ -227,10 +240,13 @@
       <div class="flex-1 flex flex-col overflow-hidden">
         <div class="px-2.5 py-1 bg-neutral-50 border-b border-neutral-200 flex items-center justify-between text-[11px] text-neutral-500">
           <span>任务队列 (<span id="taskTotalCount" class="font-mono font-medium text-neutral-800">0</span>)</span>
-          <div class="flex space-x-2 text-[10px] text-neutral-500">
+          <div class="flex items-center space-x-2 text-[10px] text-neutral-500">
             <span>待处理: <b id="taskPendingCount" class="font-mono text-neutral-700">0</b></span>
             <span>成功: <b id="taskSuccessCount" class="font-mono text-neutral-900">0</b></span>
             <span>失败: <b id="taskFailCount" class="font-mono text-neutral-500">0</b></span>
+            <button id="retryFailedBtn" onclick="retryFailedTasks()" class="hidden px-1 py-0.5 rounded border border-neutral-300 bg-white text-neutral-700 hover:text-neutral-950" title="将全部失败任务重新加入执行队列">
+              重试失败
+            </button>
           </div>
         </div>
 
@@ -265,14 +281,17 @@
           </button>
         </div>
 
-        <div class="grid grid-cols-3 gap-1">
-          <button onclick="exportCurrentItem('aoi')" class="btn-light h-6 text-[11px]">
+        <div class="grid grid-cols-4 gap-1">
+          <button onclick="exportCurrentItem('aoi')" class="btn-light h-6 px-1 text-[11px]">
             AOI 范围
           </button>
-          <button onclick="exportCurrentItem('pois')" class="btn-light h-6 text-[11px]">
+          <button onclick="exportCurrentItem('community')" class="btn-light h-6 px-1 text-[11px]">
+            小区边界
+          </button>
+          <button onclick="exportCurrentItem('pois')" class="btn-light h-6 px-1 text-[11px]">
             周边 POI
           </button>
-          <button onclick="exportCurrentItem('main_poi')" class="btn-light h-6 text-[11px]">
+          <button onclick="exportCurrentItem('main_poi')" class="btn-light h-6 px-1 text-[11px]">
             主点 POI
           </button>
         </div>
@@ -330,10 +349,93 @@
 
   <script>
     // ===== 全局状态 =====
+    const STORAGE_KEY = 'baidu_aoi_extractor_state_v2';
     let candidateResults = [];
     let tasksList = [];
     let selectedTaskId = null;
     let isCrawling = false;
+    let currentExtractMode = 'aoi';
+
+    function switchExtractMode(mode) {
+      currentExtractMode = mode === 'community' ? 'community' : 'aoi';
+      const aoiBtn = document.getElementById('modeAoiBtn');
+      const commBtn = document.getElementById('modeCommunityBtn');
+      if (aoiBtn && commBtn) {
+        if (currentExtractMode === 'aoi') {
+          aoiBtn.className = 'px-1.5 py-0.5 rounded font-medium bg-white text-neutral-900 shadow-xs transition';
+          commBtn.className = 'px-1.5 py-0.5 rounded font-medium text-neutral-600 hover:text-neutral-900 transition';
+        } else {
+          commBtn.className = 'px-1.5 py-0.5 rounded font-medium bg-white text-neutral-900 shadow-xs transition';
+          aoiBtn.className = 'px-1.5 py-0.5 rounded font-medium text-neutral-600 hover:text-neutral-900 transition';
+        }
+      }
+      saveState();
+    }
+
+    function saveState() {
+      try {
+        const useProfile = !!(document.getElementById('useProfileCheckbox') && document.getElementById('useProfileCheckbox').checked);
+        const compactTasks = tasksList.map(t => {
+          const { geojson, ...rest } = t;
+          return rest;
+        });
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          taskMode: currentExtractMode,
+          useProfile: useProfile,
+          selectedTaskId: selectedTaskId,
+          tasksList: compactTasks,
+        }));
+      } catch (e) {
+        try {
+          const liteTasks = tasksList.map(t => ({
+            id: t.id, name: t.name, uid: t.uid, address: t.address,
+            mode: t.mode, status: t.status, points_count: t.points_count,
+            buildings_count: t.buildings_count || 0, pois_count: t.pois_count || 0,
+            main_poi: t.main_poi || null, error: t.error || '', warning: t.warning || '',
+            wgs84_points: [], pois: [], buildings: [], boundary: [],
+          }));
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            taskMode: currentExtractMode,
+            useProfile: false,
+            selectedTaskId: selectedTaskId,
+            tasksList: liteTasks,
+          }));
+        } catch (err2) {}
+      }
+    }
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.tasksList)) {
+          tasksList = parsed.tasksList.map(t => ({
+            ...t,
+            mode: t.mode === 'community' ? 'community' : 'aoi',
+            status: t.status === 'running' ? 'pending' : (t.status || 'pending'),
+            buildings: t.buildings || [],
+            boundary: t.boundary || [],
+            buildings_count: t.buildings_count || 0,
+            wgs84_points: t.wgs84_points || [],
+            pois: t.pois || [],
+          }));
+        }
+        if (parsed && parsed.taskMode) {
+          currentExtractMode = parsed.taskMode === 'community' ? 'community' : 'aoi';
+        }
+        const cb = document.getElementById('useProfileCheckbox');
+        if (cb && typeof parsed.useProfile === 'boolean') {
+          cb.checked = parsed.useProfile;
+        }
+        selectedTaskId = parsed.selectedTaskId || null;
+        switchExtractMode(currentExtractMode);
+        renderTasksTable();
+        if (selectedTaskId) {
+          selectTaskRow(selectedTaskId);
+        }
+      } catch (e) {}
+    }
 
     // ===== 地图初始化 =====
     let map = null;
@@ -407,11 +509,11 @@
       baseLayers[currentBaseLayer].addTo(map);
       
       const layerNames = {
-        'amap': '高德地图 (国内极速)',
-        'satellite': '高德卫星影像 (国内极速)',
+        'amap': '高德地图 (GCJ-02，与 WGS-84 存在百米级偏移)',
+        'satellite': '高德卫星影像 (GCJ-02，与 WGS-84 存在百米级偏移)',
         'bing': 'Bing 必应中国',
-        'carto': 'CARTO 浅灰底图',
-        'osm': 'OpenStreetMap'
+        'carto': 'CARTO 浅灰底图 (WGS-84 无偏移)',
+        'osm': 'OpenStreetMap (WGS-84 无偏移)'
       };
       showToast(`底图: ${layerNames[currentBaseLayer] || currentBaseLayer.toUpperCase()}`);
     }
@@ -486,9 +588,15 @@
     }
 
     // ===== 单点检索 =====
+    let isSearching = false;
     async function searchSinglePlace() {
+      if (isSearching) return;
       const q = document.getElementById('singleQueryInput').value.trim();
       if (!q) return;
+
+      isSearching = true;
+      const searchBtn = document.getElementById('searchSingleBtn');
+      if (searchBtn) searchBtn.disabled = true;
 
       log(`检索地点: "${q}" ...`);
       const wrap = document.getElementById('candidateWrap');
@@ -497,10 +605,11 @@
       list.innerHTML = `<div class="p-3 text-center text-neutral-400 text-xs">正在搜索匹配地点...</div>`;
 
       try {
+        const useProfile = !!(document.getElementById('useProfileCheckbox') && document.getElementById('useProfileCheckbox').checked);
         const resp = await fetch('/api/search', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query: q })
+          body: JSON.stringify({ query: q, use_profile: useProfile })
         });
         const data = await resp.json();
         candidateResults = data.candidates || [];
@@ -508,6 +617,9 @@
       } catch (err) {
         log(`检索失败: ${err.message}`);
         list.innerHTML = `<div class="p-3 text-center text-neutral-600 text-xs">检索异常: ${escapeHtml(err.message)}</div>`;
+      } finally {
+        isSearching = false;
+        if (searchBtn) searchBtn.disabled = false;
       }
     }
 
@@ -580,17 +692,24 @@
         name: item.name,
         uid: item.uid || '',
         address: item.address || '',
+        mode: item.mode || currentExtractMode,
         status: 'pending',
         points_count: 0,
+        buildings_count: 0,
         pois_count: 0,
+        aoi_uid: '',
         wgs84_points: [],
+        buildings: [],
+        boundary: [],
         geojson: null,
         pois: [],
         main_poi: null,
+        warning: '',
         error: ''
       };
       tasksList.push(task);
       renderTasksTable();
+      saveState();
       return task;
     }
 
@@ -604,6 +723,7 @@
       renderTasksTable();
       clearMapLayers();
       document.getElementById('selectedPlaceLabel').textContent = '未选择';
+      saveState();
     }
 
     function renderTasksTable() {
@@ -617,6 +737,11 @@
       document.getElementById('taskPendingCount').textContent = pendingCount;
       document.getElementById('taskSuccessCount').textContent = successCount;
       document.getElementById('taskFailCount').textContent = failCount;
+
+      const retryBtn = document.getElementById('retryFailedBtn');
+      if (retryBtn) {
+        retryBtn.classList.toggle('hidden', failCount === 0);
+      }
 
       if (totalCount === 0) {
         tbody.innerHTML = `
@@ -633,16 +758,20 @@
         let statusBadge = '';
         if (t.status === 'pending') statusBadge = '<span class="badge-status status-pending">待处理</span>';
         else if (t.status === 'running') statusBadge = '<span class="badge-status status-running animate-pulse">提取中</span>';
-        else if (t.status === 'success') statusBadge = '<span class="badge-status status-success">成功</span>';
-        else if (t.status === 'fail') statusBadge = '<span class="badge-status status-fail">失败</span>';
+        else if (t.status === 'success') statusBadge = `<span class="badge-status status-success" title="${escapeHtml(t.warning || '提取成功')}">${t.warning ? '部分' : '成功'}</span>`;
+        else if (t.status === 'fail') statusBadge = `<span class="badge-status status-fail cursor-pointer" title="${escapeHtml(t.error || '点击重试')}" onclick="event.stopPropagation(); retryTask('${t.id}')">失败↻</span>`;
 
         const isSelected = t.id === selectedTaskId;
+        const isComm = t.mode === 'community';
+        const metricText = isComm ? (t.buildings_count > 0 ? `${t.buildings_count}栋` : '-') : (t.points_count || '-');
+        const hasMetric = isComm ? t.buildings_count > 0 : t.points_count > 0;
+        const modeTag = isComm ? '<span class="text-[9px] text-neutral-500 mr-1">[小区]</span>' : '';
         return `
           <tr class="hover:bg-neutral-50 cursor-pointer ${isSelected ? 'bg-neutral-100 font-medium' : ''}" onclick="selectTaskRow('${t.id}')">
             <td class="py-1 px-2 text-center text-neutral-400 font-mono text-[10px]">${idx + 1}</td>
-            <td class="py-1 px-2 text-neutral-800 truncate max-w-[130px]" title="${escapeHtml(t.name)}">${escapeHtml(t.name)}</td>
+            <td class="py-1 px-2 text-neutral-800 truncate max-w-[130px]" title="${escapeHtml(t.name)}">${modeTag}${escapeHtml(t.name)}</td>
             <td class="py-1 px-1">${statusBadge}</td>
-            <td class="py-1 px-1 text-center font-mono text-[11px] ${t.points_count > 0 ? 'text-neutral-900 font-bold' : 'text-neutral-300'}">${t.points_count || '-'}</td>
+            <td class="py-1 px-1 text-center font-mono text-[11px] ${hasMetric ? 'text-neutral-900 font-bold' : 'text-neutral-300'}">${metricText}</td>
             <td class="py-1 px-2 text-right">
               <button onclick="event.stopPropagation(); removeTask('${t.id}')" class="text-neutral-300 hover:text-neutral-800 p-0.5">
                 ✕
@@ -658,19 +787,57 @@
       selectedTaskId = id;
       const task = tasksList.find(t => t.id === id);
       renderTasksTable();
+      saveState();
 
       if (task) {
         document.getElementById('selectedPlaceLabel').textContent = task.name;
-        if (task.status === 'success') {
+        if (task.status === 'success' || (task.pois && task.pois.length > 0)) {
           renderTaskOnMap(task);
         }
       }
+    }
+
+    function retryTask(id) {
+      if (isCrawling) {
+        showToast('批量提取进行中');
+        return;
+      }
+      const task = tasksList.find(t => t.id === id);
+      if (!task) return;
+      task.status = 'pending';
+      task.error = '';
+      renderTasksTable();
+      saveState();
+      runSingleTask(id);
+    }
+
+    function retryFailedTasks() {
+      if (isCrawling) {
+        showToast('批量提取进行中');
+        return;
+      }
+      let resetCount = 0;
+      tasksList.forEach(t => {
+        if (t.status === 'fail') {
+          t.status = 'pending';
+          t.error = '';
+          resetCount++;
+        }
+      });
+      if (resetCount === 0) {
+        showToast('暂无失败任务');
+        return;
+      }
+      renderTasksTable();
+      saveState();
+      startBatchCrawl();
     }
 
     function removeTask(id) {
       tasksList = tasksList.filter(t => t.id !== id);
       if (selectedTaskId === id) selectedTaskId = null;
       renderTasksTable();
+      saveState();
     }
 
     // ===== 地图渲染 (单色专业 GIS 配色) =====
@@ -680,8 +847,43 @@
 
       map.invalidateSize();
 
-      // 渲染 AOI 面: 黑边框 + 浅灰透明填充
-      if (task.wgs84_points && task.wgs84_points.length >= 3) {
+      // 小区模式渲染: 合并小区边界 + 建筑轮廓多边形
+      if (task.mode === 'community' && ((task.boundary && task.boundary.length > 0) || (task.buildings && task.buildings.length > 0))) {
+        const group = L.featureGroup();
+        (task.boundary || []).forEach(ring => {
+          if (ring && ring.length >= 3) {
+            const latlngs = ring.map(p => [p[1], p[0]]);
+            group.addLayer(L.polygon(latlngs, {
+              color: '#111827',
+              weight: 2,
+              fillColor: '#374151',
+              fillOpacity: 0.16
+            }));
+          }
+        });
+        (task.buildings || []).forEach(ring => {
+          if (ring && ring.length >= 3) {
+            const latlngs = ring.map(p => [p[1], p[0]]);
+            group.addLayer(L.polygon(latlngs, {
+              color: '#4b5563',
+              weight: 1,
+              dashArray: '3,3',
+              fillColor: '#111827',
+              fillOpacity: 0.28
+            }));
+          }
+        });
+        aoiPolygonLayer = group.addTo(map);
+        aoiPolygonLayer.bindPopup(`
+          <div class="p-2 text-xs font-sans">
+            <div class="font-bold text-neutral-900 mb-1">${escapeHtml(task.name)} [小区]</div>
+            <div class="text-neutral-500 text-[11px]">建筑: ${task.buildings_count || 0} 栋 | 边界环: ${(task.boundary || []).length}</div>
+            ${task.warning ? `<div class="text-neutral-400 text-[10px] mt-0.5">${escapeHtml(task.warning)}</div>` : ''}
+          </div>
+        `, { autoClose: false });
+        map.fitBounds(aoiPolygonLayer.getBounds(), { padding: [30, 30], maxZoom: 17 });
+        setTimeout(() => aoiPolygonLayer && aoiPolygonLayer.openPopup(), 150);
+      } else if (task.wgs84_points && task.wgs84_points.length >= 3) {
         const latlngs = task.wgs84_points.map(p => [p[1], p[0]]);
         aoiPolygonLayer = L.polygon(latlngs, {
           color: '#111827',
@@ -727,35 +929,54 @@
       const task = tasksList.find(t => t.id === id);
       if (!task) return;
 
+      const useProfile = !!(document.getElementById('useProfileCheckbox') && document.getElementById('useProfileCheckbox').checked);
+      const isCommunity = task.mode === 'community';
+      const endpoint = isCommunity ? '/api/extract-community' : '/api/extract-single';
+
       task.status = 'running';
       renderTasksTable();
-      log(`提取: [${task.name}] ...`);
+      log(`提取${isCommunity ? '[小区]' : ''}: [${task.name}] ...`);
 
       try {
-        const resp = await fetch('/api/extract-single', {
+        const resp = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             name: task.name,
             uid: task.uid,
-            headless: true
+            headless: true,
+            use_profile: useProfile,
           })
         });
         const res = await resp.json();
         if (res.success) {
           task.status = 'success';
           task.uid = res.uid || task.uid;
-          task.points_count = res.points_count;
-          task.wgs84_points = res.wgs84_points;
-          task.geojson = res.geojson;
-          task.pois = res.pois || [];
-          task.pois_count = (res.pois || []).length;
-          task.main_poi = res.main_poi;
+          task.warning = res.warning || '';
+          if (isCommunity) {
+            task.aoi_uid = res.aoi_uid || '';
+            task.buildings = res.buildings || [];
+            task.boundary = res.boundary || [];
+            task.buildings_count = res.buildings_count || 0;
+            if (task.warning) log(`[${task.name}] 提示: ${task.warning}`);
+            log(`[${task.name}] 小区提取成功 (${task.buildings_count} 栋建筑)`);
+          } else {
+            task.points_count = res.points_count;
+            task.wgs84_points = res.wgs84_points;
+            task.geojson = res.geojson;
+            task.pois = res.pois || [];
+            task.pois_count = (res.pois || []).length;
+            task.main_poi = res.main_poi;
+            log(`[${task.name}] 成功 (${res.points_count} 顶点)`);
+          }
           selectTaskRow(task.id);
-          log(`[${task.name}] 成功 (${res.points_count} 顶点)`);
           showToast(`[${task.name}] 提取成功`);
         } else {
           task.status = 'fail';
+          task.uid = res.uid || task.uid;
+          task.pois = res.pois || [];
+          task.pois_count = (res.pois || []).length;
+          task.main_poi = res.main_poi || null;
           task.error = res.error || '失败';
           log(`[${task.name}] 失败: ${task.error}`);
           showToast(`[${task.name}] 提取失败`);
@@ -767,6 +988,7 @@
       }
 
       renderTasksTable();
+      saveState();
     }
 
     async function startBatchCrawl() {
@@ -819,8 +1041,24 @@
         return;
       }
       const task = tasksList.find(t => t.id === selectedTaskId);
-      if (!task || task.status !== 'success') {
-        showToast('选中记录尚未提取成功');
+      if (!task) {
+        showToast('选中记录不存在');
+        return;
+      }
+      if (type === 'aoi' && (!task.wgs84_points || task.wgs84_points.length === 0)) {
+        showToast('选中记录无 AOI 多边形数据');
+        return;
+      }
+      if (type === 'community' && (!(task.boundary && task.boundary.length > 0) && !(task.buildings && task.buildings.length > 0))) {
+        showToast('选中记录无小区边界或建筑轮廓数据');
+        return;
+      }
+      if (type === 'pois' && (!task.pois || task.pois.length === 0)) {
+        showToast('选中记录无周边 POI 数据');
+        return;
+      }
+      if (type === 'main_poi' && (!task.main_poi || task.main_poi.longitude == null)) {
+        showToast('选中记录无核心 POI 数据');
         return;
       }
 
@@ -884,6 +1122,7 @@
     window.addEventListener('DOMContentLoaded', () => {
       lucide.createIcons();
       initLeafletMap();
+      loadState();
       log("系统就绪。");
     });
   </script>
