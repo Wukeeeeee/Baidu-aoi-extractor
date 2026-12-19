@@ -11,6 +11,7 @@ import time
 from typing import List, Tuple, Dict, Any, Optional
 import pandas as pd
 import geopandas as gpd
+from shapely import make_valid, union_all
 from shapely.geometry import Polygon, Point
 
 
@@ -40,12 +41,13 @@ def _repair_polygon(points: List[Tuple[float, float]]):
         pts.append(pts[0])
     poly = Polygon(pts)
     if not poly.is_valid:
-        poly = poly.buffer(0)
-    if poly.is_empty:
+        poly = make_valid(poly)
+        if poly.geom_type == "GeometryCollection":
+            # 修复结果可能含退化线段，面图层只保留所有有面积的部分。
+            poly = union_all([part for part in poly.geoms if part.area > 0])
+    if poly.is_empty or poly.geom_type not in ("Polygon", "MultiPolygon"):
         return None
-    if poly.geom_type == "MultiPolygon" and poly.geoms:
-        poly = max(poly.geoms, key=lambda g: g.area)
-    return poly if poly.geom_type == "Polygon" else None
+    return poly
 
 
 WGS84_PRJ_CONTENT = (
